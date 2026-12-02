@@ -135,76 +135,78 @@ par(mfrow = c(1, 1))
 ```
 L'ACF et PACF ne présentant de forme assez sympa, on choisie des valeurs parcimonieuses pour p_max et q_max
 
-```{r}
-p_max <- 2
-q_max <- 2
 
-# Tableau pour stocker les résultats
+
+```{r}
+# ==============================================================================
+# 4. RECHERCHE SUR GRILLE : ORDRES (p, q) ET LOIS D'INNOVATIONS D(0, 1)
+# ==============================================================================
+p_max <- 5
+q_max <- 5
+lois_candidates <- c("std", "sstd", "norm", "snorm", "ged", "sged")
+
 resultats <- data.frame(
   p = integer(),
   q = integer(),
+  Loi = character(),
   AIC = numeric(),
   BIC = numeric(),
   LogLik = numeric(),
-  LB_std_pval = numeric(),   # Ljung-Box sur résidus standardisés
-  LB_sq_pval = numeric(),    # Ljung-Box sur résidus standardisés au carré
-  ARCH_LM_pval = numeric(),  # Test ARCH-LM résiduel
-  Signif_Params = logical(), # Tous les paramètres sont-ils significatifs ?
+  LB_std_pval = numeric(),
+  LB_sq_pval = numeric(),
+  ARCH_LM_pval = numeric(),
+  Signif_Params = logical(),
+  GOF_min_pval = numeric(),
   stringsAsFactors = FALSE
 )
 
-cat("Recherche du meilleur modèle GARCH(p, q) en cours...\n")
-
-for (p in 1:p_max) {      # p >= 1 requis pour avoir un effet ARCH/GARCH
-  for (q in 0:q_max) {    # q = 0 correspond à un modèle ARCH(p)
-    
-    # Spécification du modèle (moyenne nulle car X_t est un bruit blanc faible)
-    # Note : "std" (Student-t) est souvent préféré à "norm" en finance, adaptable selon le cas
-    spec <- ugarchspec(
-      variance.model = list(model = "sGARCH", garchOrder = c(p, q)),
-      mean.model = list(armaOrder = c(0, 0), include.mean = FALSE),
-      distribution.model = "norm" 
-    )
-    
-    # Estimation avec gestion des erreurs de convergence
-    fit <- tryCatch(
-      ugarchfit(spec = spec, data = X_t, solver = "hybrid"),
-      error = function(e) NULL,
-      warning = function(w) NULL
-    )
-    
-    # Vérification de la convergence
-    if (!is.null(fit) && convergence(fit) == 0) {
+for (loi in lois_candidates) {
+  for (p in 1:p_max) {
+    for (q in 0:q_max) {
       
-      # Critères d'information
-      ic <- infocriteria(fit)
-      aic_val <- ic[1]
-      bic_val <- ic[2]
+      spec <- ugarchspec(
+        variance.model = list(model = "sGARCH", garchOrder = c(p, q)),
+        mean.model = list(armaOrder = c(0, 0), include.mean = FALSE),
+        distribution.model = loi
+      )
       
-      # Extraction des résidus standardisés (z_t = X_t / sigma_t)
-      z_t <- as.numeric(residuals(fit, standardize = TRUE))
+      fit <- tryCatch(
+        suppressWarnings(ugarchfit(spec = spec, data = X_t, solver = "hybrid")),
+        error = function(e) NULL
+      )
       
-      # Tests diagnostics sur les résidus standardisés (lag = 10)
-      lb_std <- Box.test(z_t, lag = 10, type = "Ljung-Box")$p.value
-      lb_sq  <- Box.test(z_t^2, lag = 10, type = "Ljung-Box")$p.value
-      arch_r <- ArchTest(z_t, lags = 10)$p.value
-      
-      # Vérification de la significativité des coefficients (p-value < 0.05)
-      pvals <- fit@fit$matcoef[, 4]
-      all_signif <- all(pvals < 0.05)
-      
-      # Enregistrement
-      resultats <- rbind(resultats, data.frame(
-        p = p,
-        q = q,
-        AIC = aic_val,
-        BIC = bic_val,
-        LogLik = likelihood(fit),
-        LB_std_pval = lb_std,
-        LB_sq_pval = lb_sq,
-        ARCH_LM_pval = arch_r,
-        Signif_Params = all_signif
-      ))
+      if (!is.null(fit) && convergence(fit) == 0) {
+        ic <- infocriteria(fit)
+        z_t <- as.numeric(residuals(fit, standardize = TRUE))
+        
+        # Tests de blancheur (z_t et z_t^2)
+        lb_std <- Box.test(z_t, lag = 10, type = "Ljung-Box")$p.value
+        lb_sq  <- Box.test(z_t^2, lag = 10, type = "Ljung-Box")$p.value
+        arch_r <- ArchTest(z_t, lags = 10)$p.value
+        
+        # Test de significativité de tous les coefficients estimés
+        pvals <- fit@fit$matcoef[, 4]
+        all_signif <- all(!is.na(pvals) & pvals < 0.05)
+        
+        # Test d'adéquation de la loi d'hypothèse (Adjusted Pearson GoF)
+        gof_mat <- tryCatch(gof(fit, groups = c(20, 30, 40, 50)), error = function(e) NULL)
+        gof_min <- if (!is.null(gof_mat)) min(as.numeric(gof_mat[, 3]), na.rm = TRUE) else NA_real_
+        
+        resultats <- rbind(resultats, data.frame(
+          p = p,
+          q = q,
+          Loi = loi,
+          AIC = ic[1],
+          BIC = ic[2],
+          LogLik = likelihood(fit),
+          LB_std_pval = lb_std,
+          LB_sq_pval = lb_sq,
+          ARCH_LM_pval = arch_r,
+          Signif_Params = all_signif,
+          GOF_min_pval = gof_min,
+          stringsAsFactors = FALSE
+        ))
+      }
     }
   }
 }
@@ -213,64 +215,106 @@ for (p in 1:p_max) {      # p >= 1 requis pour avoir un effet ARCH/GARCH
 
 ```{r}
 # ==============================================================================
-# 5. FILTRAGE ET SÉLECTION DU MODÈLE OPTIMAL
+# 5. FILTRAGE SÉQUENTIEL AVEC AFFICHAGE PAR LOI À CHAQUE ÉTAPE
 # ==============================================================================
-# Un modèle valide doit :
-# 1. Avoir des résidus standardisés non corrélés (LB_std_pval > 0.05)
-# 2. Ne plus présenter d'effet ARCH (LB_sq_pval > 0.05 et ARCH_LM_pval > 0.05)
-# 3. Idéalement avoir tous ses paramètres significatifs (Signif_Params == TRUE)
-
-modeles_valides <- subset(resultats, LB_sq_pval > 0.05 & ARCH_LM_pval > 0.05 & Signif_Params == TRUE)
-
-# Si aucun modèle ne respecte strictement la significativité totale, on relâche cette contrainte
-if (nrow(modeles_valides) == 0) {
-  cat("Aucun modèle avec tous les paramètres strictement significatifs. Relâchement du critère...\n")
-  modeles_valides <- subset(resultats, LB_sq_pval > 0.05 & ARCH_LM_pval > 0.05)
+lister_modeles_par_loi <- function(df_etape, lois, titre_etape) {
+  cat("\n====================================================================\n")
+  cat(titre_etape, "\n")
+  cat("====================================================================\n")
+  for (l in lois) {
+    sub_l <- subset(df_etape, Loi == l)
+    cat(sprintf("-> Loi %-6s : ", paste0("'", l, "'")))
+    if (nrow(sub_l) == 0) {
+      cat("Aucun modèle retenu.\n")
+    } else {
+      details <- sprintf("sGARCH(%d,%d) [BIC=%.4f | GOF_p=%.4f]",
+                         sub_l$p, sub_l$q, sub_l$BIC, sub_l$GOF_min_pval)
+      cat(paste(details, collapse = "  ;  "), "\n")
+    }
+  }
 }
 
-# Tri par critère BIC croissant (plus parcimonieux que l'AIC)
-modeles_valides <- modeles_valides[order(modeles_valides$BIC), ]
+# Étape 0 : Modèles ayant convergé
+lister_modeles_par_loi(
+  resultats, lois_candidates,
+  "ÉTAPE 0 : Modèles ayant convergé"
+)
 
-print("--- TABLEAU RÉCAPITULATIF DES MODÈLES VALIDES ---")
-print(modeles_valides)
+# Étape 1 : Blancheur des résidus standardisés (z_t et z_t^2) + absence d'ARCH
+etape1_blancheur <- subset(
+  resultats,
+  LB_std_pval > 0.05 & LB_sq_pval > 0.05 & ARCH_LM_pval > 0.05
+)
+lister_modeles_par_loi(
+  etape1_blancheur, lois_candidates,
+  "ÉTAPE 1 : Modèles passant les tests de blancheur (z_t, z_t^2, ARCH-LM > 0.05)"
+)
 
-# Sélection du meilleur couple (p_opt, q_opt)
-p_opt <- modeles_valides$p[1]
-q_opt <- modeles_valides$q[1]
+# Étape 2 : Significativité de tous les coefficients (p-values < 0.05)
+etape2_signif <- subset(etape1_blancheur, Signif_Params == TRUE)
+lister_modeles_par_loi(
+  etape2_signif, lois_candidates,
+  "ÉTAPE 2 : Modèles avec tous les coefficients significatifs (p < 0.05)"
+)
 
-cat(sprintf("\n>>> MEILLEUR MODÈLE SÉLECTIONNÉ : GARCH(%d, %d) <<<\n", p_opt, q_opt))
+# Étape 3 : Validation de la loi d'hypothèse (Pearson GoF p-value > 0.05)
+etape3_loi <- subset(etape2_signif, !is.na(GOF_min_pval) & GOF_min_pval > 0.05)
+lister_modeles_par_loi(
+  etape3_loi, lois_candidates,
+  "ÉTAPE 3 : Modèles validant le test de la loi d'hypothèse (Pearson GoF > 0.05)"
+)
+
+# Étape 4 : Sélection finale par BIC minimal (avec repli sécurisé si aucun ne passe GoF à 5%)
+if (nrow(etape3_loi) > 0) {
+  candidats_finaux <- etape3_loi
+} else if (nrow(etape2_signif) > 0) {
+  cat("\n[Note] Aucun modèle ne passe strictement le test Pearson GoF à 5 % ; sélection parmi l'Étape 2.\n")
+  candidats_finaux <- etape2_signif
+} else {
+  cat("\n[Note] Relâchement de la significativité stricte ; sélection parmi l'Étape 1.\n")
+  candidats_finaux <- etape1_blancheur
+}
+
+candidats_finaux <- candidats_finaux[order(candidats_finaux$BIC), ]
+rownames(candidats_finaux) <- NULL
+
+cat("\n--- CLASSEMENT FINAL PAR BIC CROISSANT ---\n")
+print(candidats_finaux)
+
+p_opt   <- candidats_finaux$p[1]
+q_opt   <- candidats_finaux$q[1]
+loi_opt <- candidats_finaux$Loi[1]
+
+cat(sprintf("\n>>> MODÈLE OPTIMAL RETENU (BIC min) : sGARCH(%d, %d) avec loi '%s' <<<\n",
+            p_opt, q_opt, loi_opt))
 ```
 
 
 ```{r}
 # ==============================================================================
-# 6. ESTIMATION FINALE ET DIAGNOSTICS COMPLETS DU MEILLEUR MODÈLE
+# 6. ESTIMATION FINALE ET DIAGNOSTICS DU MODÈLE OPTIMAL
 # ==============================================================================
 best_spec <- ugarchspec(
   variance.model = list(model = "sGARCH", garchOrder = c(p_opt, q_opt)),
   mean.model = list(armaOrder = c(0, 0), include.mean = FALSE),
-  distribution.model = "norm"
+  distribution.model = loi_opt
 )
 
 best_fit <- ugarchfit(spec = best_spec, data = X_t)
-
-# Affichage complet (paramètres, tests de Ljung-Box, ARCH-LM, Nyblom, Sign Bias)
 show(best_fit)
 
-# Extraction des résidus standardisés pour diagnostics graphiques
 z_best <- as.numeric(residuals(best_fit, standardize = TRUE))
 
-# Test de normalité de Jarque-Bera sur les résidus standardisés
-print(jarque.bera.test(z_best))
+if (loi_opt == "norm") {
+  print(jarque.bera.test(z_best))
+}
 
-# Graphiques de diagnostic
 par(mfrow = c(2, 2))
-plot(best_fit, which = 3)  # Volatilité conditionnelle estimée (sigma_t)
-plot(best_fit, which = 9)  # QQ-Plot des résidus standardisés
+plot(best_fit, which = 3)  # Écart-type conditionnel estimé (sigma_t)
+plot(best_fit, which = 9)  # QQ-Plot contre la loi théorique 'loi_opt'
 Acf(z_best, main = "ACF des résidus standardisés")
 Acf(z_best^2, main = "ACF des résidus standardisés au carré")
 par(mfrow = c(1, 1))
 ```
-
 
 

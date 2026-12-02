@@ -22,15 +22,29 @@ execute:
 ---
 
 ```{r}
+r_files <- list.files(
+  path = "farima_tsla/R",
+  pattern = "\\.R$",
+  full.names = TRUE
+)
+
+invisible(lapply(r_files, source, encoding = "UTF-8"))
+```
+
+
+```{r}
 #| label: setup
 #| include: false
 knitr::opts_chunk$set(echo = TRUE, fig.align = "center", dpi = 110, out.width = "100%")
 
+getwd()
 # ---- Deux interrupteurs ------------------------------------------------------------------
 MODE_RAPIDE    <- FALSE   # TRUE : grille réduite, bootstrap et backtest allégés (vérifier que tout tourne)
 EXECUTER_TESTS <- FALSE   # TRUE : exécute tests/test_modules.R dans ce rapport (1 à 3 min)
 
-source("R/00_utils.R", encoding = "UTF-8")
+#source("developpers/Bruno/steps/farima_tsla/R/00_utils.R", encoding = "UTF-8")
+source("farima_tsla/R/00_utils.R", encoding = "UTF-8")
+
 dispo   <- charger_packages()          # vérifie quantmod, xts, zoo, tseries ; signale fracdiff, rugarch
 modules <- sourcer_modules("R")        # charge 01_ ... 10_ dans l'ordre
 set.seed(CONFIG$graine)
