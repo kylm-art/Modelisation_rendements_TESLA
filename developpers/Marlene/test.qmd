@@ -1,5 +1,510 @@
 ---
-title: "test"
-format: html
+title: "ARIMA–TGARCH Modeling Analysis of Tesla Stock Data"
+subtitle: "Reproduction sous R de Han (2024), *Journal of Statistics and Economics*, vol. 1, n° 4, p. 48-52"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+    theme: flatly
+    code_folding: show
+params:
+  fichier: ""             # CSV exporté d'investing.com ; vide = téléchargement Yahoo Finance
+  debut: "2022-01-03"
+  fin: "2024-07-18"
+  adf_lags: 10            # retards du test ADF : 10 = réglage de l'article ; ou "AIC" / "BIC"
 ---
 
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 4.5, fig.align = "center")
+options(knitr.kable.NA = "")
+```
+
+# Pipeline de l'analyse
+
+Le document suit l'ordre de l'article. Chaque étape du schéma correspond à une section, et chaque figure ou tableau porte le même numéro que dans l'article.
+
+```{r pipeline, echo = FALSE, fig.width = 10, fig.height = 6.2}
+etapes <- list(
+  c("1. Données",            "Cours de clôture TSLA\n03/01/2022 – 18/07/2024"),
+  c("2. Description (4.1)",  "Chronogramme, QQ-plot\nShapiro-Wilk, skewness,\nkurtosis, Jarque-Bera"),
+  c("3. Stationnarité (4.1)", "Test ADF (Tableau 1)\n→ différence première"),
+  c("4. ARIMA (4.2)",        "Choix p, q par AIC\nARIMA(2,1,2) (Tableau 2)\néquation (7)"),
+  c("5. Résidus (4.3.1)",    "Résidus² (Fig. 1a)\nACF/PACF (Fig. 2)\nTest Phillips-Perron"),
+  c("6. Tests ARCH (4.3.2)", "Portmanteau-Q et LM\nretards 4 à 24 (Fig. 1b)"),
+  c("7. TGARCH(1,1) (4.4)",  "Estimation (Tableau 3)\nAIC / BIC\nTest de Nyblom"),
+  c("8. Validation",         "Intervalle (Fig. 3a)\nDensité résidus (Fig. 3b)\nComparaison à l'article"))
+op <- par(mar = c(0, 0, 0, 0))
+plot.new(); plot.window(xlim = c(0, 4), ylim = c(0, 2))
+pos <- cbind(x = rep(0.5:3.5, 2), y = rep(c(1.5, 0.5), each = 4))
+cols <- c("#DCE9F5", "#DCE9F5", "#DCE9F5", "#FCE5CD", "#FCE5CD", "#FCE5CD", "#D9EAD3", "#D9EAD3")
+for (i in seq_along(etapes)) {
+  rect(pos[i, 1] - 0.45, pos[i, 2] - 0.38, pos[i, 1] + 0.45, pos[i, 2] + 0.38,
+       col = cols[i], border = "grey40", lwd = 1.5)
+  text(pos[i, 1], pos[i, 2] + 0.26, etapes[[i]][1], font = 2, cex = 1.05)
+  text(pos[i, 1], pos[i, 2] - 0.06, etapes[[i]][2], cex = 0.85)
+}
+for (i in 1:3) arrows(pos[i, 1] + 0.45, 1.5, pos[i + 1, 1] - 0.45, 1.5, length = 0.1, lwd = 2)
+arrows(3.5, 1.12, 0.5, 0.88, length = 0.1, lwd = 2, col = "grey30")
+for (i in 5:7) arrows(pos[i, 1] + 0.45, 0.5, pos[i + 1, 1] - 0.45, 0.5, length = 0.1, lwd = 2)
+legend("bottom", horiz = TRUE, bty = "n", cex = 0.9, inset = -0.01,
+       fill = c("#DCE9F5", "#FCE5CD", "#D9EAD3"),
+       legend = c("Préparation et description", "Modèle de la moyenne", "Modèle de la volatilité"))
+par(op)
+```
+
+```{r packages}
+pkgs <- c("quantmod", "xts", "zoo", "forecast", "tseries", "urca", "aTSA",
+          "moments", "rugarch", "knitr")
+manquants <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(manquants)) install.packages(manquants)
+
+library(xts); library(forecast); library(tseries); library(urca)
+library(moments); library(rugarch); library(knitr)
+```
+
+# Étape 1 – Données
+
+L'article utilise les cours de clôture de Tesla publiés par investing.com, du 3 janvier 2022 au 18 juillet 2024. L'article annonce 639 données, mais ses statistiques (Jarque-Bera notamment) correspondent à 638 cours : le 639 compte sans doute la ligne d'en-tête du CSV. Les prix sont ajustés du split 3:1 d'août 2022.
+
+* Si `params$fichier` est renseigné, le CSV exporté d'investing.com est lu (versions anglaise et française du site).
+* Sinon, la série est téléchargée sur Yahoo Finance (`TSLA.Close`, également ajusté du split).
+
+```{r lecture}
+vers_num <- function(v) {
+  v <- gsub("[\\s  $]", "", as.character(v), perl = TRUE)
+  if (any(grepl(",\\d{1,2}$", v))) { v <- gsub("\\.", "", v); v <- gsub(",", ".", v) }
+  else v <- gsub(",", "", v)
+  as.numeric(v)
+}
+
+lire_investing <- function(chemin) {
+  d <- read.csv(chemin, check.names = FALSE, stringsAsFactors = FALSE,
+                fileEncoding = "UTF-8-BOM")
+  names(d) <- trimws(names(d))
+  col_date <- grep("^date$", names(d), ignore.case = TRUE, value = TRUE)[1]
+  col_prix <- grep("^(price|dernier|close|clôture|cloture)$", names(d),
+                   ignore.case = TRUE, value = TRUE)[1]
+  if (is.na(col_date) || is.na(col_prix))
+    stop("Colonnes 'Date' et 'Price'/'Dernier' introuvables dans le CSV.")
+  for (f in c("%m/%d/%Y", "%d.%m.%Y", "%d/%m/%Y", "%Y-%m-%d")) {
+    dates <- as.Date(d[[col_date]], format = f)
+    if (!anyNA(dates)) break
+  }
+  if (anyNA(dates)) stop("Format de date non reconnu.")
+  x <- xts(vers_num(d[[col_prix]]), order.by = dates); colnames(x) <- "Close"
+  x
+}
+
+telecharger_yahoo <- function() {
+  tsla <- quantmod::getSymbols("TSLA", src = "yahoo", from = params$debut,
+                               to = as.Date(params$fin) + 1, auto.assign = FALSE)
+  p <- quantmod::Cl(tsla); colnames(p) <- "Close"; p
+}
+telecharger_stooq <- function() {          # source de secours
+  url <- sprintf("https://stooq.com/q/d/l/?s=tsla.us&d1=%s&d2=%s&i=d",
+                 gsub("-", "", params$debut), gsub("-", "", params$fin))
+  d <- read.csv(url)
+  xts(d$Close, order.by = as.Date(d$Date), dimnames = list(NULL, "Close"))
+}
+
+cache <- "TSLA_2022-01-03_2024-07-18.csv"
+if (nzchar(params$fichier)) {
+  prix <- lire_investing(params$fichier)
+} else if (file.exists(cache)) {           # données déjà téléchargées
+  d <- read.csv(cache); prix <- xts(d$Close, as.Date(d$Date), dimnames = list(NULL, "Close"))
+} else {
+  prix <- tryCatch(telecharger_yahoo(), error = function(e) {
+    message("Yahoo indisponible, essai avec Stooq : ", conditionMessage(e))
+    telecharger_stooq()
+  })
+  write.csv(data.frame(Date = index(prix), Close = as.numeric(prix)), cache, row.names = FALSE)
+}
+prix <- prix[paste0(params$debut, "/", params$fin)]
+x  <- as.numeric(prix)     # cours de clôture
+dx <- diff(x)              # différence première x_t - x_{t-1}
+
+kable(data.frame(Début = start(prix), Fin = end(prix), N = length(x),
+                 Minimum = min(x), Maximum = max(x), Moyenne = mean(x)),
+      digits = 2, caption = "Article : N = 639 (638 cours + en-tête), min = 108,10 $, max = 399,93 $")
+```
+
+# Étape 2 – Description de la série (section 4.1)
+
+## Chronogramme du cours de clôture
+
+```{r chronogramme}
+plot(index(prix), x, type = "l", col = "steelblue", lwd = 1.2,
+     xlab = "Time", ylab = "Closing price (USD)",
+     main = "Time series of Tesla closing price")
+abline(h = 250, lty = 2, col = "grey50")
+```
+
+## Diagramme QQ
+
+```{r qqplot, fig.width = 6, fig.height = 5}
+qqnorm(x, main = "Normal Q-Q Plot of closing price")
+qqline(x, col = "red", lwd = 2)
+```
+
+## Tests de normalité et forme de la distribution
+
+```{r normalite}
+sw <- shapiro.test(x)
+jb <- jarque.bera.test(x)
+n  <- length(x)
+# Formules de l'article = e1071::skewness / kurtosis, type 3 (défaut) :
+skew_art <- skewness(x) * ((n - 1) / n)^(3/2)
+kurt_art <- kurtosis(x) * ((n - 1) / n)^2 - 3
+tab_desc <- data.frame(
+  Statistique = c("Shapiro-Wilk W", "Skewness", "Kurtosis (excès)", "Jarque-Bera"),
+  Valeur      = round(c(sw$statistic, skew_art, kurt_art, jb$statistic), 4),
+  `p-value`   = c(format(sw$p.value, digits = 4), "", "", format(jb$p.value, digits = 4)),
+  check.names = FALSE)
+kable(tab_desc,
+      caption = "Article : W = 0,9822 (p = 5,212e-7) ; skewness = 0,3474 ; kurtosis = -0,2717 ; JB = 14,736 (p = 0,0006)")
+```
+
+# Étape 3 – Stationnarité : test ADF (section 4.1)
+
+## Tableau 1 – Test ADF
+
+Le tableau 1 de l'article donne le test sans constante ni tendance (`type = "none"`) et les valeurs critiques de Dickey-Fuller correspondantes. Le package `urca` donne exactement ce format. La p-value vient de `aTSA`.
+
+L'article ne précise pas le nombre de retards. Le tableau de sensibilité ci-dessous montre que **10 retards** redonnent exactement sa statistique (−1,0033). C'est donc la valeur par défaut de `params$adf_lags`. Ce réglage a été retrouvé par comparaison avec l'article, et non choisi par un critère statistique. Pour un choix fondé sur un critère, mettre `adf_lags: "BIC"` ou `"AIC"`.
+
+```{r tableau1}
+# adf_lags = un nombre fixe (0, 1, 2...) ou "AIC" / "BIC" : sélection automatique
+# du nombre de retards par critère d'information (au plus 10), sans référence à l'article
+if (params$adf_lags %in% c("AIC", "BIC")) {
+  sel <- ur.df(x, type = "none", lags = 10, selectlags = params$adf_lags)
+  k   <- as.integer(nrow(sel@testreg$coefficients) - 1)
+} else {
+  k <- as.integer(params$adf_lags)
+}
+
+adf_ur <- ur.df(x, type = "none", lags = k)
+adf_aT <- aTSA::adf.test(x, nlag = k + 1, output = FALSE)
+adf_p  <- adf_aT$type1[k + 1, "p.value"]
+
+tableau1 <- data.frame(
+  ` `           = c("Value of test-statistic", "Critical value at 1%",
+                    "Critical value at 5%", "Critical value at 10%"),
+  `t- statistic` = c(adf_ur@teststat[1], adf_ur@cval[1, ]),
+  `p-value`     = c(adf_p, NA, NA, NA), check.names = FALSE)
+kable(tableau1, digits = 4, row.names = FALSE,
+      caption = sprintf("Table 1. ADF Test, %d retard(s), choix : %s (article : -1,0033 ; p = 0,3161)", k, params$adf_lags))
+```
+
+### Sensibilité au nombre de retards
+
+L'article ne précise pas le nombre de retards du test ADF. Ce tableau est un **diagnostic** : il calcule la statistique pour 0 à 10 retards, afin de repérer le réglage probable de l'auteur. Il ne modifie pas le tableau 1, dont le nombre de retards dépend uniquement de `params$adf_lags`.
+
+```{r adf-retards}
+aT_all <- aTSA::adf.test(x, nlag = 11, output = FALSE)$type1
+sens <- data.frame(
+  Retards = 0:10,
+  `ADF (urca)` = sapply(0:10, function(k) ur.df(x, type = "none", lags = k)@teststat[1]),
+  `p-value (aTSA)` = aT_all[1:11, "p.value"], check.names = FALSE)
+sens$`Écart à -1,0033` <- sens$`ADF (urca)` - (-1.0033)
+sens$` ` <- ifelse(abs(sens$`Écart à -1,0033`) == min(abs(sens$`Écart à -1,0033`)),
+                   "← le plus proche de l'article", "")
+kable(sens, digits = 4, row.names = FALSE)
+
+# nombre de retards choisi automatiquement par critère d'information
+for (crit in c("AIC", "BIC")) {
+  s <- ur.df(x, type = "none", lags = 10, selectlags = crit)
+  cat(sprintf("Sélection %s : %d retard(s), statistique = %.4f\n",
+              crit, as.integer(nrow(s@testreg$coefficients) - 1),
+              s@teststat[1]))
+}
+```
+
+Pour reproduire le tableau de l'article, on peut fixer `adf_lags` au nombre de retards repéré ici. Il faut alors le signaler dans le rapport : ce choix vient de la comparaison avec l'article, et non d'un critère statistique. `r if (all(sens[['ADF (urca)']] > -1.62)) 'Pour 0 à 10 retards, toutes les statistiques restent au-dessus de −1,62 : la conclusion (racine unitaire non rejetée) ne dépend pas de ce choix.' else 'Attention : pour certains nombres de retards, la statistique passe sous −1,62, et la conclusion du test dépend alors de ce choix.'`
+
+**À propos de la p-value.** Deux méthodes de calcul courantes donnent des p-values un peu différentes pour la même statistique :
+
+```{r adf-pvalues}
+kable(data.frame(
+  Méthode = c("Table de Dickey-Fuller interpolée (aTSA)", "MacKinnon 1996 (urca::punitroot)", "Article"),
+  `p-value` = c(adf_p, punitroot(adf_ur@teststat[1], N = length(x), trend = "nc", statistic = "t"), 0.3161),
+  check.names = FALSE), digits = 4)
+```
+
+Aucune de ces deux méthodes ne redonne exactement 0,3161. Ce petit écart ne change pas la conclusion du test.
+
+La statistique est supérieure aux trois valeurs critiques : on ne rejette pas la racine unitaire. La série est donc différenciée une fois.
+
+```{r adf-diff}
+adf_dx <- ur.df(dx, type = "none", lags = k)
+kable(data.frame(Statistique = adf_dx@teststat[1], t(adf_dx@cval[1, ])),
+      digits = 4, caption = "ADF sur la série différenciée")
+```
+
+# Étape 4 – Modèle ARIMA (section 4.2)
+
+## Choix de l'ordre par AIC
+
+```{r grille-aic}
+grille <- expand.grid(p = 0:3, q = 0:3)
+crit <- t(apply(grille, 1, function(o) {
+  m <- try(Arima(x, order = c(o["p"], 1, o["q"]), include.drift = TRUE), silent = TRUE)
+  if (inherits(m, "try-error")) return(c(NA, NA, NA, NA))
+  c(m$aic, m$bic, m$loglik, sum(residuals(m)^2))
+}))
+grille$AIC <- crit[, 1]; grille$BIC <- crit[, 2]
+grille$logLik <- crit[, 3]; grille$SCE <- crit[, 4]
+grille <- grille[order(grille$AIC), ]
+grille$Rang <- seq_len(nrow(grille))
+grille$Modèle <- ifelse(grille$p == 2 & grille$q == 2, "← ARIMA(2,1,2) de l'article", "")
+kable(grille[, c("Rang", "p", "q", "AIC", "BIC", "logLik", "SCE", "Modèle")],
+      digits = 2, row.names = FALSE,
+      caption = "ARIMA(p,1,q) avec dérive : tous les modèles classés par AIC (SCE = somme des carrés des erreurs)")
+
+```
+
+### Choix automatique avec `auto.arima`
+
+Avec ses réglages par défaut, `auto.arima` utilise une vraisemblance approchée (`approximation = TRUE` dès que n > 150) pendant sa recherche pas à pas. On compare ce choix avec une recherche exacte et exhaustive :
+
+```{r auto-arima}
+auto_defaut <- auto.arima(x, d = 1)
+auto_exact  <- auto.arima(x, d = 1, approximation = FALSE, stepwise = FALSE)
+auto_defaut
+auto_exact
+kable(data.frame(
+  Réglage = c("auto.arima par défaut", "auto.arima exact (approximation = FALSE, stepwise = FALSE)"),
+  Modèle  = c(paste(forecast:::arima.string(auto_defaut)),
+              paste(forecast:::arima.string(auto_exact))),
+  AICc    = c(auto_defaut$aicc, auto_exact$aicc)), digits = 2)
+```
+
+> Si `auto.arima` retient (2,1,2) par défaut mais un autre modèle en recherche exacte, le choix de l'article vient très probablement de la recherche approchée de `auto.arima`. L'auteur aurait ensuite réestimé le (2,1,2) avec une dérive : c'est ce modèle qui redonne μ = −0,2504 et AIC = 4565,42.
+
+```{r rang-212, include = FALSE}
+rang212 <- grille$Rang[grille$p == 2 & grille$q == 2]
+aic212  <- grille$AIC[grille$p == 2 & grille$q == 2]
+best    <- grille[1, ]
+sous2   <- grille[grille$p <= 2 & grille$q <= 2, ][1, ]
+g2      <- grille[grille$p <= 2 & grille$q <= 2, ]
+sce_min <- g2[which.min(g2$SCE), ]
+bic_min <- grille[which.min(grille$BIC), ]
+```
+
+> L'ARIMA(2,1,2) de l'article a un AIC de `r sprintf("%.2f", aic212)` et arrive **`r rang212`e sur `r nrow(grille)`**. Le plus petit AIC est celui de l'ARIMA(`r best$p`,1,`r best$q`) (`r sprintf("%.2f", best$AIC)`). En se limitant à p, q ≤ 2, le meilleur est l'ARIMA(`r sous2$p`,1,`r sous2$q`) (`r sprintf("%.2f", sous2$AIC)`). Le choix de l'article ne vient donc pas de la minimisation de l'AIC, contrairement à ce qu'il annonce. Selon le BIC, le meilleur modèle est l'ARIMA(`r bic_min$p`,1,`r bic_min$q`).
+>
+> L'article dit avoir choisi selon « la somme des carrés des erreurs et le critère AIC ». Or, parmi les modèles d'ordre ≤ 2, la plus petite SCE est obtenue par l'**ARIMA(`r sce_min$p`,1,`r sce_min$q`)**. La SCE diminue toujours quand on ajoute des paramètres à un modèle emboîté : elle avantage mécaniquement le modèle le plus gros. `r if (sce_min$p == 2 && sce_min$q == 2) "C'est l'explication la plus probable du choix de l'auteur." else "La SCE n'explique donc pas non plus, à elle seule, le choix de l'auteur."` On garde quand même le (2,1,2) pour reproduire ses résultats. Quand les modèles d'ordre élevé en tête du classement ont des AIC presque égaux, c'est souvent le signe d'une surparamétrisation : des racines AR et MA se compensent.
+
+## Tableau 2 – Estimation de l'ARIMA(2,1,2)
+
+Un ARIMA(2,1,2) avec dérive revient à un ARMA(2,2) avec moyenne μ sur la série différenciée. L'AIC de l'article, 4565,42 = −2 × (−2276,71) + 2 × 6, correspond bien à 6 paramètres.
+
+```{r tableau2}
+fit_arima <- arima(dx, order = c(2, 0, 2), include.mean = TRUE)
+cf <- coef(fit_arima); se <- sqrt(diag(fit_arima$var.coef))
+ordre <- c("intercept", "ar1", "ar2", "ma1", "ma2")
+tableau2 <- data.frame(Variable = c("μ", "AR(1)", "AR(2)", "MA(1)", "MA(2)"),
+                       Coefficient = cf[ordre], Std.Error = se[ordre])
+kable(tableau2, digits = 4, row.names = FALSE,
+      caption = "Table 2. Model Parameter Estimation Results")
+cat(sprintf("AIC = %.2f   |   log-likelihood = %.2f   (article : 4565,42 et -2276,71)\n",
+            AIC(fit_arima), fit_arima$loglik))
+```
+
+Même modèle estimé avec `forecast::Arima` (ARIMA(2,1,2) avec dérive). Selon l'algorithme d'optimisation, la valeur de μ peut changer à la troisième décimale :
+
+```{r tableau2-forecast}
+fit_arima_fc <- Arima(x, order = c(2, 1, 2), include.drift = TRUE)
+fit_arima_ml <- Arima(x, order = c(2, 1, 2), include.drift = TRUE, method = "ML")
+ordre_fc <- c("drift", "ar1", "ar2", "ma1", "ma2")
+kable(data.frame(Variable = c("μ (drift)", "AR(1)", "AR(2)", "MA(1)", "MA(2)"),
+                 `stats::arima` = cf[ordre],
+                 `forecast::Arima` = coef(fit_arima_fc)[ordre_fc],
+                 `forecast::Arima (ML)` = coef(fit_arima_ml)[ordre_fc],
+                 `Std.Error (forecast)` = sqrt(diag(fit_arima_fc$var.coef))[ordre_fc],
+                 Article = c(-0.2504, 0.1923, 0.6084, -0.2130, -0.5486),
+                 check.names = FALSE),
+      digits = 4, row.names = FALSE,
+      caption = sprintf("forecast::Arima : AIC = %.2f ; logLik = %.2f  |  méthode ML : AIC = %.2f ; logLik = %.2f",
+                        fit_arima_fc$aic, fit_arima_fc$loglik, fit_arima_ml$aic, fit_arima_ml$loglik))
+```
+
+Les coefficients diffèrent légèrement d'une méthode à l'autre, mais la log-vraisemblance est quasi identique. La vraisemblance est presque plate autour de l'optimum : les racines AR et MA se compensent en partie. Ces écarts sont négligeables devant les erreurs-types.
+
+```{r racines}
+cat("Racines AR :", round(Mod(polyroot(c(1, -cf["ar1"], -cf["ar2"]))), 3),
+    " | Racines MA :", round(Mod(polyroot(c(1, cf["ma1"], cf["ma2"]))), 3), "\n")
+```
+
+Le modèle estimé (équation 7) s'écrit :
+
+$$(1 `r sprintf("%+.4f", -cf["ar1"])`B `r sprintf("%+.4f", -cf["ar2"])`B^2)(1-B)x_t = `r sprintf("%.4f", cf["intercept"])` + (1 `r sprintf("%+.4f", cf["ma1"])`B `r sprintf("%+.4f", cf["ma2"])`B^2)\varepsilon_t$$
+
+*Article : $(1-0.1923B-0.6084B^2)(1-B)x_t=-0.2504+(1-0.213B-0.5486B^2)\varepsilon_t$*
+
+# Étape 5 – Analyse des résidus (section 4.3.1)
+
+```{r residus}
+res  <- residuals(fit_arima)
+res2 <- res^2
+```
+
+## Figure 1(a) – Résidus au carré
+
+```{r figure1a}
+plot(ts(as.numeric(res2)), xlab = "Time", ylab = "squared_residuals",
+     main = "Figure 1 (a). Time Sequence Diagram of Residuals Squared")
+```
+
+## Figure 2 – ACF et PACF des résidus au carré
+
+```{r figure2, fig.height = 4.2}
+par(mfrow = c(1, 2))
+acf(as.numeric(res2),  main = "ACF of Squared Residuals")
+pacf(as.numeric(res2), main = "PACF of Squared Residuals")
+par(mfrow = c(1, 1))
+```
+
+## Test de Phillips-Perron sur les résidus au carré
+
+```{r pp}
+pp_res2 <- pp.test(as.numeric(res2))
+kable(data.frame(`Dickey-Fuller Z(alpha)` = pp_res2$statistic,
+                 `Truncation lag` = pp_res2$parameter,
+                 `p-value` = pp_res2$p.value, check.names = FALSE),
+      digits = 4, row.names = FALSE,
+      caption = "Phillips-Perron test (article : 0,01)")
+```
+
+# Étape 6 – Tests d'effet ARCH (section 4.3.2)
+
+## Figure 1(b) – Diagramme de diagnostic ARCH
+
+Les quatre panneaux sont ceux de l'article : résidus, résidus au carré, p-values du test Portmanteau-Q et p-values du test LM.
+
+```{r figure1b, fig.height = 6}
+arch_tab <- aTSA::arch.test(fit_arima, output = TRUE)
+```
+
+## Tableau des tests Portmanteau-Q et LM
+
+```{r tableau-arch}
+kable(data.frame(Order = arch_tab[, "order"],
+                 PQ = arch_tab[, "PQ"], `PQ p-value` = arch_tab[, 3],
+                 LM = arch_tab[, "LM"], `LM p-value` = arch_tab[, 5],
+                 check.names = FALSE),
+      digits = 4, row.names = FALSE,
+      caption = "ARCH heteroscedasticity test for residuals (H0 : pas d'effet ARCH)")
+```
+
+# Étape 7 – Modèle TGARCH(1,1) (section 4.4)
+
+Le modèle (équation 9) s'écrit
+$$x_t=\mu+a_t,\quad a_t=z_t\sigma_t,\quad z_t\sim N(0,1)$$
+$$\sigma_t^2=w+\alpha\varepsilon_{t-1}^2+\beta\sigma_{t-1}^2+\gamma\sigma_{t-1}^2d_{t-1}$$
+
+Dans `rugarch`, c'est le modèle `gjrGARCH`. Il donne les cinq paramètres du tableau 3, la valeur critique de Nyblom de 1,88 au seuil de 1 % et l'AIC par observation. Comme dans l'article, il est appliqué à la série différenciée.
+
+```{r tgarch}
+spec_tg <- ugarchspec(
+  variance.model     = list(model = "gjrGARCH", garchOrder = c(1, 1)),
+  mean.model         = list(armaOrder = c(0, 0), include.mean = TRUE),
+  distribution.model = "norm")
+dx_xts <- xts(dx, order.by = index(prix)[-1])   # dates réelles pour la figure 3(a)
+fit_tg <- ugarchfit(spec_tg, data = dx_xts, solver = "hybrid")
+fit_tg
+```
+
+## Tableau 3 – Estimation du TGARCH
+
+```{r tableau3}
+tableau3 <- data.frame(fit_tg@fit$matcoef, check.names = FALSE)
+colnames(tableau3) <- c("Estimate", "Std.Error", "t-value", "P-value")
+rownames(tableau3) <- c("μ", "w", "α", "β", "γ")
+kable(tableau3, digits = 6, caption = "Table 3. Parameter Estimation of TGARCH")
+```
+
+```{r ic}
+ic <- infocriteria(fit_tg)
+kable(data.frame(AIC = ic["Akaike", 1], BIC = ic["Bayes", 1]), digits = 4,
+      caption = "Critères d'information (article : AIC = 7,0777 ; BIC = 7,1126)")
+```
+
+## Test de Nyblom
+
+```{r nyblom}
+nb <- nyblom(fit_tg)
+kable(data.frame(`Joint statistic` = nb$JointStat,
+                 `10%` = nb$JointCritical[1], `5%` = nb$JointCritical[2],
+                 `1%` = nb$JointCritical[3], check.names = FALSE),
+      digits = 4, row.names = FALSE,
+      caption = "Nyblom stability test, joint (article : 1,1576 < 1,88)")
+kable(data.frame(Paramètre = c("μ", "w", "α", "β", "γ"),
+                 Statistique = nb$IndividualStat[, 1]), digits = 4, row.names = FALSE,
+      caption = paste0("Statistiques individuelles (valeurs critiques 10 % / 5 % / 1 % : ",
+                       paste(round(nb$IndividualCritical, 2), collapse = " / "), ")"))
+```
+
+# Étape 8 – Validation
+
+## Figure 3(a) – Estimation par intervalle
+
+```{r figure3a}
+plot(fit_tg, which = 1)
+```
+
+Le texte de l'article commente l'intervalle de confiance à 99 %. On le trace aussi et on compte les observations qui en sortent :
+
+```{r intervalle99}
+sig <- as.numeric(sigma(fit_tg)); m <- as.numeric(fitted(fit_tg))
+inf99 <- m - qnorm(0.995) * sig; sup99 <- m + qnorm(0.995) * sig
+dehors <- dx < inf99 | dx > sup99
+dts <- index(dx_xts)
+plot(dts, dx, type = "l", col = "steelblue", xlab = "Time", ylab = "Returns",
+     ylim = range(dx, inf99, sup99), main = "Series with 99% conditional interval")
+lines(dts, sup99, col = "red"); lines(dts, inf99, col = "red")
+points(dts[dehors], dx[dehors], pch = 19, col = "red", cex = 0.7)
+```
+
+Observations hors de l'intervalle à 99 % : **`r sum(dehors)`** sur `r length(dx)`, soit `r sprintf("%.2f %%", 100 * mean(dehors))`.
+
+## Figure 3(b) – Densité empirique des résidus standardisés
+
+```{r figure3b, fig.width = 7, fig.height = 5}
+plot(fit_tg, which = 8)
+```
+
+## Comparaison de tous les résultats avec l'article
+
+```{r comparaison}
+article <- c(N = 638, Max = 399.93, Min = 108.10, Shapiro_W = 0.9822,
+  Skewness = 0.3474, Kurtosis = -0.2717, Jarque_Bera = 14.736, JB_pvalue = 0.0006,
+  ADF_stat = -1.0033, ADF_pvalue = 0.3161,
+  ARIMA_mu = -0.2504, AR1 = 0.1923, AR2 = 0.6084, MA1 = -0.2130, MA2 = -0.5486,
+  ARIMA_AIC = 4565.42, ARIMA_logLik = -2276.71, PP_pvalue = 0.01,
+  TG_mu = -0.105699, TG_w = 0.536288, TG_alpha = 0.032583, TG_beta = 0.965218,
+  TG_gamma = -0.012214, TG_AIC = 7.0777, TG_BIC = 7.1126, Nyblom_joint = 1.1576)
+obtenu <- c(length(x), max(x), min(x), sw$statistic, skew_art, kurt_art,
+  jb$statistic, jb$p.value, adf_ur@teststat[1], adf_p,
+  cf[ordre], AIC(fit_arima), fit_arima$loglik, pp_res2$p.value,
+  coef(fit_tg), ic[1:2, 1], nb$JointStat)
+comp <- data.frame(Indicateur = names(article), Article = article,
+                   Obtenu = as.numeric(obtenu), row.names = NULL)
+comp$Écart <- comp$Obtenu - comp$Article
+kable(comp, digits = 4)
+```
+
+# Remarques sur l'article
+
+* **AIC.** L'AIC du TGARCH (7,08) est divisé par le nombre d'observations, alors que celui de l'ARIMA (4565) ne l'est pas. Sur la même échelle, l'ARIMA vaut `r sprintf("%.4f", AIC(fit_arima) / length(dx))`. La conclusion reste valable si ce chiffre est supérieur à l'AIC du TGARCH.
+* **Choix de l'ARIMA.** L'article dit avoir choisi l'ordre par l'AIC, mais l'ARIMA(2,1,2) n'arrive que `r rang212`e sur `r nrow(grille)` dans la grille de l'étape 4.
+* **Tests Q et LM.** H0 est l'absence d'effet ARCH. Des p-values inférieures à 0,05 font donc *rejeter* l'homoscédasticité.
+* **Test PP.** C'est un test de stationnarité, pas d'hétéroscédasticité.
+* **Paramètre γ.** Il est non significatif dans l'article (p = 0,39). L'effet de levier n'y est donc pas démontré.
+* **Figure 3(a).** Le titre du graphique de l'article (« 2 Conditional SD ») correspond à un intervalle d'environ 95 %. Le texte, lui, parle de 99 %. Les deux versions sont tracées ci-dessus.
+
+```{r session}
+sessionInfo()
+```
